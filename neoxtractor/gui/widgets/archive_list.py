@@ -161,6 +161,29 @@ class ArchiveList(QtWidgets.QListView):
             bar = self.verticalScrollBar()
             bar.setValue(bar.value() - dy)
 
+    # --- viewport anchors ---------------------------------------------------
+
+    def top_visible_row(self) -> int:
+        """The model row at the viewport's top edge, or -1 when none.
+
+        Filtered-out rows are never laid out, so the item under the
+        viewport's top-left pixel is the topmost *visible* row; a row
+        scrolled partly off the top still owns that pixel.  An empty or not-
+        yet-laid-out view returns -1.
+        """
+        if self.model() is None:
+            return -1
+        index = self.indexAt(QtCore.QPoint(0, 0))
+        return index.row() if index.isValid() else -1
+
+    def scroll_to_row(
+        self, row: int, hint: QtWidgets.QAbstractItemView.ScrollHint
+    ) -> None:
+        """Scroll the viewport so the given model row sits at *hint*."""
+        if self.model() is None:
+            return
+        self.scrollTo(self.model().index(row, 0), hint)
+
     # --- binding ------------------------------------------------------------
 
     def set_source(self, source: ArchiveSource | None) -> None:

@@ -70,6 +70,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._source: ArchiveSource | None = None
         self._filter = EntryFilter()
         self._waiting_key: int | None = None
+        self._filter_count_label: QtWidgets.QLabel | None = None
+        self._filter_visible_count = 0
 
         self._probe_thread: QtCore.QThread | None = None
         self._probe_worker: ProbeWorker | None = None
@@ -535,6 +537,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._waiting_key = None
         self.list_widget.set_source(None)
         self.preview_widget.clear()
+        self._remove_filter_count()
+        self._filter_visible_count = 0
         self.setWindowTitle("NeoXtractor")
         self.unload_action.setEnabled(False)
         self.statusBar().clearMessage()
@@ -620,6 +624,7 @@ class MainWindow(QtWidgets.QMainWindow):
         content_can_hide = self._filter.content_can_hide()
         model = self.list_widget.model()
         list_model = model if isinstance(model, ArchiveListModel) else None
+        visibility_changed = False
         self.list_widget.setUpdatesEnabled(False)
         try:
             for key, outcome in batch:
@@ -632,8 +637,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
                 if list_model is not None:
                     list_model.refresh_row(key)
-                if content_can_hide:
-                    self._update_row_visibility(key)
+                if content_can_hide and self._update_row_visibility(key):
+                    visibility_changed = True
                 if self._waiting_key == key and self._archive is not None:
                     self._waiting_key = None
                     extension = self._source.usable_extension(key)
@@ -643,6 +648,9 @@ class MainWindow(QtWidgets.QMainWindow):
                     )
         finally:
             self.list_widget.setUpdatesEnabled(True)
+        if visibility_changed:
+            # The running count moved; refresh the label without a full pass.
+            self._update_filter_count(len(self._source), self._filter_visible_count)
 
         self._probe_shown = done
         if self._probe_bar is not None:
@@ -773,16 +781,84 @@ class MainWindow(QtWidgets.QMainWindow):
         self._apply_filter()
 
     def _apply_filter(self) -> None:
-        if self._source is None:
-            return
-        for row in range(len(self._source)):
-            self._update_row_visibility(row)
+        """Re-evaluate every row's visibility, then reposition and re-count.
 
-    def _update_row_visibility(self, row: int) -> None:
-        if self._source is None:
+        The top visible row is recorded as an anchor first; after the pass
+        the view jumps to the first surviving row at or below it, else the
+        last one above.  This pins the user's place in both directions:
+        narrowing keeps it in the matching set, releasing keeps the anchor
+        row at the top as hidden rows re-enter the layout.  The pass also
+        refreshes the permanent "Showing M of N" status-bar label, shown
+        while the filter hides anything.
+        """
+        source = self._source
+        if source is None:
             return
-        hidden = not self._filter.matches(self._source, row)
+        anchor = self.list_widget.top_visible_row()
+        total = len(source)
+        visible: list[int] = []
+        self.list_widget.setUpdatesEnabled(False)
+        try:
+            for row in range(total):
+                hidden = not self._filter.matches(source, row)
+                self.list_widget.setRowHidden(row, hidden)
+                if not hidden:
+                    visible.append(row)
+        finally:
+            self.list_widget.setUpdatesEnabled(True)
+        self._filter_visible_count = len(visible)
+        self._reposition_after_filter(anchor, visible)
+        self._update_filter_count(total, len(visible))
+
+    def _reposition_after_filter(self, anchor: int, visible: list[int]) -> None:
+        """Scroll to the anchor's neighbourhood within the surviving rows."""
+        if not visible:
+            # Nothing matches: leave the viewport where it is.
+            return
+        hint = QtWidgets.QAbstractItemView.ScrollHint
+        at_or_below = next((row for row in visible if row >= anchor), None)
+        if at_or_below is not None:
+            self.list_widget.scroll_to_row(at_or_below, hint.PositionAtTop)
+            return
+        above = [row for row in visible if row < anchor]
+        self.list_widget.scroll_to_row(above[-1], hint.PositionAtBottom)
+
+    def _update_row_visibility(self, row: int) -> bool:
+        """Re-apply the filter to one row; return whether visibility changed.
+
+        The incremental path for probe results landing mid-scan: it keeps
+        the running visible count exact; the caller refreshes the label
+        once per batch.
+        """
+        source = self._source
+        if source is None:
+            return False
+        hidden = not self._filter.matches(source, row)
+        if hidden == self.list_widget.isRowHidden(row):
+            return False
         self.list_widget.setRowHidden(row, hidden)
+        self._filter_visible_count += -1 if hidden else 1
+        return True
+
+    def _update_filter_count(self, total: int, shown: int) -> None:
+        """Show "Showing M of N" in the status bar while rows are hidden."""
+        if shown >= total:
+            self._remove_filter_count()
+            return
+        label = self._filter_count_label
+        if label is None:
+            label = QtWidgets.QLabel(self)
+            self.statusBar().addPermanentWidget(label)
+            self._filter_count_label = label
+        label.setText(f"Showing {shown} of {total}")
+        label.show()
+
+    def _remove_filter_count(self) -> None:
+        label = self._filter_count_label
+        self._filter_count_label = None
+        if label is not None:
+            self.statusBar().removeWidget(label)
+            label.deleteLater()
 
     # --- config manager -----------------------------------------------------
 
