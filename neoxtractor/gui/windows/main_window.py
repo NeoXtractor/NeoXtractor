@@ -43,7 +43,7 @@ from neoxtractor.gui.windows.settings_window import SettingsWindow
 from neoxtractor.gui.windows.viewer_tab_window import ViewerTabWindow
 
 OPEN_FILTER = (
-    "Supported Files (*.npk *.expk *.idx *.wpk);;All Files (*)"
+    "Supported Files (*.npk *.expk *.idx *.wpk *.zip);;All Files (*)"
 )
 
 
