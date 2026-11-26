@@ -5,8 +5,11 @@ archive); the entry table is read from the end-of-central-directory record at
 the file tail, so no scanning of local headers happens at load.  Entries are
 addressed by central-directory order (key == position).  Stored (method 0) and
 deflate (method 8) payloads decode; anything else (bzip2, zstd, AES) is an
-unknown algorithm and raises at ``get_res``.  Zip64 and self-extracting
-prefixes are out of scope for this build.
+unknown algorithm and raises at ``get_res``.  Password-encrypted entries
+(general-purpose flag bit 0) list as ENCRYPTED -- this build carries no ZIP
+keys, so a decoded read raises ``missing-option`` and only ``decoded=False``
+serves the stored bytes.  Zip64 and self-extracting prefixes refuse the whole
+archive as a typed version violation.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from neoxtractor.core.packages.errors import (
     NoSuchEntry,
     PayloadDecodeError,
     UnsupportedRef,
+    VersionUnsupported,
 )
 
 FORMAT = "zip"
@@ -61,10 +65,17 @@ class ZIPArchive(Archive):
         self._closed = False
         self._entries: list[EntryInfo] = []
         self._by_name: dict[str, int] = {}
-        # (local-header offset, compress method, stored size, data offset)
-        self._data: list[tuple[int, int, int, int]] = []
+        # (local-header offset, compress method, stored size, encrypted)
+        self._data: list[tuple[int, int, int, bool]] = []
+        self._open_streams: list[io.BytesIO] = []
         self.count = 0
-        self.capabilities = frozenset({Capability.DATA, Capability.NAMES_PLAINTEXT})
+        self.capabilities = frozenset(
+            {
+                Capability.DATA,
+                Capability.NAMES_PLAINTEXT,
+                Capability.DECODED_SIZE,
+            }
+        )
 
     # --- loading -----------------------------------------------------------
 
@@ -81,6 +92,13 @@ class ZIPArchive(Archive):
             # EOCD: +8/+10 entry counts (use the total), +12 dir size, +16 dir offset
             count = struct.unpack_from("<H", tail, at + 10)[0]
             dir_size, dir_off = struct.unpack_from("<II", tail, at + 12)
+            if count == 0xFFFF or dir_size == 0xFFFFFFFF or dir_off == 0xFFFFFFFF:
+                # Sentinel values mean the real numbers live in Zip64
+                # records, which this build does not read: refuse the
+                # whole archive as a version violation, not as corruption.
+                raise VersionUnsupported(
+                    FORMAT, self.path, "zip64", "classic (non-Zip64) archives"
+                )
             if dir_off + dir_size > size:
                 raise PayloadDecodeError(FORMAT, self.path, "corrupt",
                                          "central directory out of bounds")
@@ -101,13 +119,13 @@ class ZIPArchive(Archive):
             # A trailing slash marks a directory entry: it carries no bytes,
             # and the tree groups by path prefix, so it never becomes a row.
             if not name.endswith(("/", "\\")):
-                self._add(name, local, method, csize, usize)
+                self._add(name, local, method, csize, usize, bool(flags & 0x0001))
             pos += _CD_NAME + nlen + elen + clen
 
-    def _add(self, name: str, local: int, method: int,
-             csize: int, usize: int) -> None:
+    def _add(self, name: str, local: int, method: int, csize: int, usize: int,
+             encrypted: bool) -> None:
         key = len(self._entries)
-        self._data.append((local, method, csize, 0))
+        self._data.append((local, method, csize, encrypted))
         self._by_name.setdefault(name, key)
         self._entries.append(
             EntryInfo(
@@ -120,7 +138,7 @@ class ZIPArchive(Archive):
                 stored_size=csize,
                 decoded_size=usize,
                 container=self.path,
-                status=Status.OK,
+                status=Status.ENCRYPTED if encrypted else Status.OK,
                 extra={"method": method},
             )
         )
@@ -154,7 +172,22 @@ class ZIPArchive(Archive):
         if self._closed:
             raise ValueError("get_res on a closed archive")
         key = self._resolve_key(ref, kind)
-        local, method, csize, _ = self._data[key]
+        local, method, csize, encrypted = self._data[key]
+
+        # decoded=True promises decoded content: a password-encrypted
+        # entry has no key channel in this build, so it raises rather
+        # than passing ciphertext off as plaintext.  decoded=False stays
+        # the raw stored-bytes channel.
+        if decoded and encrypted:
+            raise PayloadDecodeError(
+                FORMAT,
+                self.path,
+                "missing-option",
+                "password-encrypted entry but this build carries no ZIP "
+                "key support; read decoded=False for the stored bytes",
+                entry=key,
+            )
+
         with self._source.open() as handle:
             handle.seek(local)
             head = handle.read(30)
@@ -165,13 +198,13 @@ class ZIPArchive(Archive):
             handle.seek(local + 30 + nlen + elen)
             raw = handle.read(csize)
 
-        if not decoded:
-            return io.BytesIO(raw)
-        if method == 0:
-            return io.BytesIO(raw)
+        if not decoded or method == 0:
+            return self._track(io.BytesIO(raw))
         if method == 8:
             try:
-                return io.BytesIO(zlib.decompressobj(-15).decompress(raw))
+                return self._track(
+                    io.BytesIO(zlib.decompressobj(-15).decompress(raw))
+                )
             except zlib.error as exc:
                 raise PayloadDecodeError(FORMAT, self.path, "corrupt",
                                          f"deflate failed for entry {key}: {exc}",
@@ -180,8 +213,16 @@ class ZIPArchive(Archive):
                                  f"compression method {method} is not supported",
                                  entry=key)
 
+    def _track(self, stream: io.BytesIO) -> io.BytesIO:
+        """Register an opened stream so close() ends the whole session."""
+        self._open_streams.append(stream)
+        return stream
+
     def close(self) -> None:
         self._closed = True
+        for stream in self._open_streams:
+            stream.close()
+        self._open_streams.clear()
 
     @property
     def closed(self) -> bool:
