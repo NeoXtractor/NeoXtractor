@@ -1,4 +1,3 @@
-import io
 import os
 import plistlib
 import re
@@ -15,6 +14,12 @@ from .cocos_parser import CocosParser
 def _extension(name: str) -> str:
     """Lowercase extension of a display name, without a leading dot."""
     return os.path.splitext(name)[1].lstrip(".").lower()
+
+
+# Image payloads the preview can decode: through Qt directly (png), through
+# the image pipeline (cbk/dds/...), or both.  An unresolvable reference
+# retries its stem under each of these extensions.
+_ASSET_EXTENSIONS = ("png", "jpg", "jpeg", "dds", "webp", "tga", "bmp", "cbk")
 
 
 class ResourceResolver:
@@ -35,25 +40,56 @@ class ResourceResolver:
         self.document_cache: dict[str, dict[str, Any] | None] = {}
 
     def resolve(self, relative_path: str) -> str | None:
-        """Find the sibling whose basename contains the path stem.
+        """Locate the sibling a resource reference points at.
 
-        Matching rule, per the viewer's display-name policy: normalize
-        separators, drop everything from the first dot, substring-match
-        against the basename.
+        Order: relative match (a sibling path ending in the reference),
+        absolute match (normalized full-path equality), then the same two
+        passes with the extension swapped for each known image suffix (a
+        csb may name ``hero.png`` while the package ships ``hero.dds``).
+        Last comes the loose stem heuristic: the reference's stem (cut at
+        its first dot, separators ignored) substring-matched against each
+        sibling's basename -- the historical rule, kept for packages whose
+        stored names carry prefixes the reference does not.
         """
         if self.siblings is None or relative_path is None:
             return None
         if relative_path in self.file_cache:
             return self.file_cache[relative_path]
 
-        needle = relative_path.replace("/", "\\").split(".", 1)[0]
-        found: str | None = None
-        for name in self.siblings.names():
-            if needle in os.path.basename(name):
-                found = name
-                break
+        target = relative_path.replace("\\", "/").lstrip("/")
+        names = list(self.siblings.names())
+        found = self._match(target, names)
+        if found is None:
+            stem, dot, old_ext = target.rpartition(".")
+            if dot and stem and old_ext.lower() in _ASSET_EXTENSIONS:
+                for alt in _ASSET_EXTENSIONS:
+                    if alt == old_ext.lower():
+                        continue
+                    found = self._match(f"{stem}.{alt}", names)
+                    if found is not None:
+                        break
+        if found is None:
+            needle = target.split(".", 1)[0]
+            for name in names:
+                if needle in os.path.basename(name):
+                    found = name
+                    break
+
         self.file_cache[relative_path] = found
         return found
+
+    @staticmethod
+    def _match(target: str, names: list[str]) -> str | None:
+        """Relative (suffix) then absolute (exact) match against siblings."""
+        suffix = "/" + target
+        for name in names:
+            flat = name.replace("\\", "/")
+            if flat.endswith(suffix):
+                return name
+        for name in names:
+            if name.replace("\\", "/").lstrip("/") == target:
+                return name
+        return None
 
     def unload_caches(self) -> None:
         """Drop every resolved resource (the next preview re-reads)."""
@@ -84,22 +120,20 @@ class ResourceResolver:
             return cached
 
         extension = _extension(name)
-        if extension not in ("cbk", "png"):
+        if extension not in _ASSET_EXTENSIONS:
             return None
         data = self._read(name)
         if data is None:
             return None
 
-        if extension == "cbk":
-            result = processors.read(io.BytesIO(data), format="image")
+        # PNG goes to Qt first; everything else -- and what Qt declines --
+        # goes to the image pipeline (cbk archives by name, dds/webp/...
+        # by content).
+        image = QtGui.QImage(data) if extension == "png" else None
+        if image is None or image.isNull():
+            fmt = "image" if extension == "cbk" else None
+            result = processors.read(data, format=fmt)
             image = result.data.toqimage() if result is not None else None
-        else:
-            image = QtGui.QImage(data)
-            if image.isNull():
-                # Qt's PNG reader declined: PIL covers odd variants
-                # (e.g. DDS-wrapped payloads).
-                result = processors.read(io.BytesIO(data))
-                image = result.data.toqimage() if result is not None else None
 
         self.cache[name] = image
         return image
@@ -242,19 +276,20 @@ class ResourceResolver:
         if name is None:
             return None
         if name not in self.document_cache:
-            data = self._read(name)
-            if data is None:
+            siblings = self.siblings
+            stream = siblings.open(name) if siblings is not None else None
+            if stream is None:
                 self.document_cache[name] = None
             else:
-                # parse_file only reads source.extension()/content(), so a
-                # stream-backed ViewSource over the sibling bytes suffices.
-                project_source = ViewSource(
-                    name=name, input="stream", stream=io.BytesIO(data)
-                )
                 try:
+                    project_source = ViewSource(
+                        name=name, input="stream", stream=stream
+                    )
                     self.document_cache[name] = (
                         CocosParser().parse_file(project_source)
                     )
                 except Exception:
                     self.document_cache[name] = None
+                finally:
+                    stream.close()
         return self.document_cache[name]
