@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from neoxtractor.gui.utils.scrolling import PixelWheelScroller
+
 
 @dataclass
 class HexAreaColors:
@@ -101,6 +103,8 @@ class HexArea(QtWidgets.QWidget):
         )
         self._corner_widget.setAutoFillBackground(True)
         self._main_layout.addWidget(self._corner_widget, 1, 1)
+
+        self._wheel = PixelWheelScroller()
 
         self._measure_font_metrics()
         self._update_scrollbar()
@@ -237,21 +241,22 @@ class HexArea(QtWidgets.QWidget):
             len(self._data) + self._bytes_per_line - 1
         ) // self._bytes_per_line + 2
 
-        # Vertical scrollbar visibility and range
-        if total_lines <= self._visible_lines:
+        # Vertical scrollbar in pixel units (row-granular or finer).
+        v_max = (total_lines - self._visible_lines) * self._char_height
+        if v_max <= 0:
             # All data fits in view, no need for scrollbar
             self._v_scrollbar.setVisible(False)
             self._v_scrollbar.setValue(0)
         else:
             # Configure scrollbar for the data
-            self._v_scrollbar.setRange(0, total_lines - self._visible_lines)
-            self._v_scrollbar.setPageStep(self._visible_lines)
-            self._v_scrollbar.setSingleStep(1)
+            self._v_scrollbar.setRange(0, v_max)
+            self._v_scrollbar.setPageStep(self._visible_lines * self._char_height)
+            self._v_scrollbar.setSingleStep(self._char_height)
             self._v_scrollbar.setVisible(True)
 
             # Ensure current position is valid
-            if self._v_scrollbar.value() > total_lines - self._visible_lines:
-                self._v_scrollbar.setValue(total_lines - self._visible_lines)
+            if self._v_scrollbar.value() > v_max:
+                self._v_scrollbar.setValue(v_max)
 
         if self._v_scrollbar.isVisible() and self._h_scrollbar.isVisible():
             self._corner_widget.setFixedSize(
@@ -393,20 +398,23 @@ class HexArea(QtWidgets.QWidget):
         row_height = self._char_height
         bytes_per_row = self._bytes_per_line
 
-        # Calculate visible range
-        first_row = self._v_scrollbar.value()
-        visible_rows = min(
-            self._visible_lines,
-            (len(self._data) + bytes_per_row - 1) // bytes_per_row - first_row,
-        )
+        # Pixel scroll: first_row = topmost row with pixels showing, sub =
+        # how much of it is clipped above the edge.
+        scroll_px = self._v_scrollbar.value()
+        first_row = scroll_px // row_height
+        sub = scroll_px - first_row * row_height
+        data_rows = (len(self._data) + bytes_per_row - 1) // bytes_per_row
 
         # For each visible row
-        for row in range(visible_rows):
-            y = rect.top() + row * row_height
-            row_addr = (first_row + row) * bytes_per_row
+        for row in range(self._visible_lines + 1):
+            abs_row = first_row + row
+            if abs_row >= data_rows:
+                break
+            y = rect.top() + row * row_height - sub
+            row_addr = abs_row * bytes_per_row
 
             # Draw alternating row backgrounds
-            if (first_row + row) % 2 == 0:
+            if abs_row % 2 == 0:
                 painter.fillRect(
                     QtCore.QRect(rect.left(), y, rect.width(), row_height),
                     self.colors.row_color,
@@ -534,14 +542,15 @@ class HexArea(QtWidgets.QWidget):
             return
 
         cursor_line = self._cursor_pos // self._bytes_per_line
+        row_height = self._char_height
+        top = self._v_scrollbar.value()  # pixels
 
-        if cursor_line < self._v_scrollbar.value():
-            # Cursor is above visible area, scroll up
-            self._v_scrollbar.setValue(cursor_line)
-        elif cursor_line >= self._v_scrollbar.value() + self._visible_lines:
-            # Cursor is below visible area, scroll down
-            # TODO: Fix the bottom issue
-            self._v_scrollbar.setValue(cursor_line - self._visible_lines + 1)
+        if cursor_line * row_height < top:
+            self._v_scrollbar.setValue(cursor_line * row_height)
+        elif cursor_line * row_height >= top + self._visible_lines * row_height:
+            self._v_scrollbar.setValue(
+                (cursor_line - self._visible_lines + 1) * row_height
+            )
 
     def setFont(self, font: QtGui.QFont | str | Sequence[str]):
         super().setFont(font)
@@ -649,9 +658,9 @@ class HexArea(QtWidgets.QWidget):
         if not (in_hex_area or in_ascii_area):
             return -1
 
-        # Calculate row and column
-        row = (pos.y() - rect.top()) // self._char_height
-        row += self._v_scrollbar.value()
+        # Row from the click's content offset plus the pixel scroll, one
+        # combined division so a clipped top row keeps its share.
+        row = (pos.y() - rect.top() + self._v_scrollbar.value()) // self._char_height
 
         col = -1
 
@@ -684,56 +693,28 @@ class HexArea(QtWidgets.QWidget):
         return -1
 
     def wheelEvent(self, event: QtGui.QWheelEvent):
-        """Handle mouse wheel events."""
+        """Scroll by pixels: trackpad 1:1, wheel 60px/notch (shared
+        translator).  A horizontal delta (trackpad x, or Shift + a vertical
+        wheel) scrolls sideways; a vertical one scrolls down.
+        """
         if len(self._data) == 0:
             return
 
-        # Check if we should scroll horizontally (with Shift key)
-        if event.modifiers() & QtGui.Qt.KeyboardModifier.ShiftModifier:
-            # Horizontal scrolling
-            if not self._h_scrollbar.isVisible():
-                return
+        steps = self._wheel.pixel_steps(event)
+        if steps is None:
+            return
+        dx, dy = steps
 
-            # Calculate scroll amount
-            delta = (
-                event.angleDelta().x()
-                if event.angleDelta().x() != 0
-                else event.angleDelta().y()
-            )
-            pixels_to_scroll = max(self._char_width * 2, abs(delta) // 4)
+        # Shift turns a vertical-only wheel into a horizontal gesture.
+        if event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier and dx == 0:
+            dx, dy = dy, 0
 
-            if delta > 0:
-                # Scroll left
-                self._h_scrollbar.setValue(
-                    max(0, self._h_scrollbar.value() - pixels_to_scroll)
-                )
-            else:
-                # Scroll right
-                max_scroll = self._h_scrollbar.maximum()
-                self._h_scrollbar.setValue(
-                    min(max_scroll, self._h_scrollbar.value() + pixels_to_scroll)
-                )
-
-        else:
-            # Vertical scrolling
-            if not self._v_scrollbar.isVisible():
-                return
-
-            # Calculate scroll amount
-            delta = event.angleDelta().y()
-            lines_to_scroll = max(1, abs(delta) // 40)
-
-            if delta > 0:
-                # Scroll up
-                self._v_scrollbar.setValue(
-                    max(0, self._v_scrollbar.value() - lines_to_scroll)
-                )
-            else:
-                # Scroll down
-                max_first_line = self._total_lines - self._visible_lines
-                self._v_scrollbar.setValue(
-                    min(max_first_line, self._v_scrollbar.value() + lines_to_scroll)
-                )
+        if dx and self._h_scrollbar.isVisible():
+            bar = self._h_scrollbar
+            bar.setValue(max(0, min(bar.value() - dx, bar.maximum())))
+        if dy and self._v_scrollbar.isVisible():
+            bar = self._v_scrollbar
+            bar.setValue(max(0, min(bar.value() - dy, bar.maximum())))
 
         self.update()
 
@@ -984,8 +965,12 @@ class HexArea(QtWidgets.QWidget):
         header_height = self._char_height + 8  # Increased header height
         rect.setTop(rect.top() + header_height)
 
-        # Draw content rows
+        # Clip to the content band: a sub-row scroll lifts the first row
+        # partly above the top, and it must not paint over the header.
+        painter.save()
+        painter.setClipRect(rect)
         self._draw_hex_content(painter, rect, address_width, hex_width, ascii_width)
+        painter.restore()
 
     def contextMenuEvent(self, event: QtGui.QContextMenuEvent):
         """Handle context menu events."""
