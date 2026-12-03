@@ -63,6 +63,8 @@
   "hxx": "h",
   "tpl": "h",
   
+  "py": "python",
+  "pyc": "python",
   "pyi": "python",
   "atlas": "yaml",
   "fnt": "text"
