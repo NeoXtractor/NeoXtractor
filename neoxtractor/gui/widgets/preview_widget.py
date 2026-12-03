@@ -118,6 +118,7 @@ class PreviewWidget(QtWidgets.QWidget):
 
         self.message_label = QtWidgets.QLabel(SELECT_ENTRY_TEXT)
         self.message_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.message_label.setWordWrap(True)
 
         self.widget_layout = QtWidgets.QVBoxLayout(self)
 
