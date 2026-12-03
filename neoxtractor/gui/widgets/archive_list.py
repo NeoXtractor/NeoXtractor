@@ -1,42 +1,37 @@
-"""QListView host for one archive's flat entry list.
+"""QTreeView host for one archive's entries (flat or directory-grouped).
 
 It owns an :class:`ArchiveListModel` over an :class:`ArchiveSource` and turns
-view interactions into neutral signals -- row, key, and display name -- so the
-main window never re-derives them.  The context menu lists the discovered
-viewers (Open in ...) and the two extract actions; extraction is the main
-window's ``gui.utils.export`` path, emitted here as a request.  There is no
-rename action: name resolution belongs to the naming layer, not this widget.
+view interactions into neutral signals keyed by entry: preview / open /
+extract carry ``(key, name)`` (extract a list of keys).  Directory nodes are
+pure grouping rows -- they never emit preview or open; extraction expands a
+selected directory into every entry beneath it, so "select a folder, export
+it" keeps each entry's full display path (the structure comes from the names,
+not the tree).
+
+Filtering hides rows through the model's visibility walk; the
+helpers here give the main window the anchor (top visible row's DFS order)
+and the scroll-to-row it needs to keep the viewport in place across a pass.
 """
 
 from __future__ import annotations
+
+from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from neoxtractor.gui.models.archive_list_model import ArchiveListModel
 from neoxtractor.gui.models.archive_source import ArchiveSource
+from neoxtractor.gui.utils.scrolling import PixelWheelScroller
 from neoxtractor.gui.viewers import registry
 
-# Pixel distance for one full wheel notch (120 angle units).  Sub-notch
-# deltas accumulate their fraction across events.
-_WHEEL_PIXELS_PER_NOTCH = 60.0
+# One knob for the tree's row metrics: per-level indentation (the branch
+# cell occupies one indentation step) and the row height, so each level
+# reads as one square step.
+_ROW_METRICS_PX = 20
 
 
-def _open_handler(widget: "ArchiveList", viewer_name: str, rows: list[int]):
-    """Bind one viewer name + row set into a no-arg menu callback."""
-
-    def handler() -> None:
-        widget._open_with(viewer_name, rows)
-
-    return handler
-
-
-class _UniformWidthDelegate(QtWidgets.QStyledItemDelegate):
-    """Report every row at the model's widest natural width.
-
-    With ``uniformItemSizes`` QListView sizes all rows from one sampled
-    hint, so this returns the model's tracked maximum as that width, leaving
-    no visible name truncated.  Height comes from the base style hint.
-    """
+class _RowHeightDelegate(QtWidgets.QStyledItemDelegate):
+    """Fix every row at ``_ROW_METRICS_PX`` tall; width stays the style's."""
 
     def sizeHint(
         self,
@@ -44,33 +39,39 @@ class _UniformWidthDelegate(QtWidgets.QStyledItemDelegate):
         index: QtCore.QModelIndex | QtCore.QPersistentModelIndex,
     ) -> QtCore.QSize:
         size = super().sizeHint(option, index)
-        model = index.model()
-        if isinstance(model, ArchiveListModel):
-            size.setWidth(max(size.width(), model.content_width()))
+        size.setHeight(_ROW_METRICS_PX)
         return size
 
 
-class ArchiveList(QtWidgets.QListView):
-    """A list of archive entries with preview / open / extract actions."""
+def _open_handler(widget: "ArchiveList", viewer_name: str, keys: list[int]):
+    """Bind one viewer name + key set into a no-arg menu callback."""
 
-    preview_entry = QtCore.Signal(int, int, str)  # row, key, name
-    open_entry = QtCore.Signal(int, int, str)  # row, key, name
-    open_entry_with = QtCore.Signal(int, int, str, str)  # row, key, name, viewer
-    extract = QtCore.Signal(list, bool)  # rows, decoded
+    def handler() -> None:
+        widget._open_with(viewer_name, keys)
+
+    return handler
+
+
+class ArchiveList(QtWidgets.QTreeView):
+    """Archive entries as a tree, with preview / open / extract actions."""
+
+    preview_entry = QtCore.Signal(int, str)  # key, name
+    open_entry = QtCore.Signal(int, str)  # key, name
+    open_entry_with = QtCore.Signal(int, str, str)  # key, name, viewer
+    extract = QtCore.Signal(list, bool)  # keys, decoded
+    selection_changed = QtCore.Signal()  # for Export enablement
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._source: ArchiveSource | None = None
-        # Fractional pixels carried between wheel events, per axis
-        # (0 = horizontal, 1 = vertical).
-        self._wheel_remainder = [0.0, 0.0]
+        self._wheel = PixelWheelScroller()
 
         self.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
         )
         # Uniform row heights: without this, every setRowHidden/dataChanged
-        # makes QListView re-measure the whole column.
-        self.setUniformItemSizes(True)
+        # makes the view re-measure the whole column.
+        self.setUniformRowHeights(True)
         # Scroll by pixels, not rows: the scrollbar value is a pixel offset,
         # so wheelEvent's per-notch pixel math maps directly instead of one
         # step jumping a whole row.
@@ -82,6 +83,10 @@ class ArchiveList(QtWidgets.QListView):
         )
         self.setDragEnabled(False)
         self.setAcceptDrops(False)
+        self.setRootIsDecorated(True)
+        self.setHeaderHidden(True)
+        self.setIndentation(_ROW_METRICS_PX)
+        self.setItemDelegate(_RowHeightDelegate(self))
         self.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
         self.doubleClicked.connect(self._on_double_clicked)
@@ -93,7 +98,7 @@ class ArchiveList(QtWidgets.QListView):
 
         QAbstractItemView arms a ``doubleClickInterval + 100 ms`` timer on
         every press and then calls ``scrollTo(pressedIndex, EnsureVisible)``
-        when it fires.  With hidden rows (an active filter), QListView's
+        when it fires.  With hidden rows (an active filter), the view's
         logical-vs-visual index bookkeeping disagrees across that path's
         geometry math, so rows that are already fully visible jump a little
         -- in an arbitrary direction, one second after the click.
@@ -112,43 +117,11 @@ class ArchiveList(QtWidgets.QListView):
     # --- scrolling ----------------------------------------------------------
 
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
-        """Scroll by pixels on the ScrollPerPixel bars, from either channel.
-
-        Windows reports wheels and trackpads alike through ``angleDelta`` (a
-        wheel's a multiple of 120, a trackpad's fine-grained); ``pixelDelta``
-        appears only on platforms with a pixel API such as macOS.  Here
-        ``pixelDelta`` maps 1:1 per axis and ``angleDelta`` scales by
-        ``_WHEEL_PIXELS_PER_NOTCH`` per 120 units, carrying its fraction per
-        axis so small deltas glide instead of jumping rows.  A direction flip
-        drops the stale fraction; a null delta falls through to the base.
-        """
-        pixels = event.pixelDelta()
-        if not pixels.isNull():
-            dx, dy = pixels.x(), pixels.y()
-            if event.inverted():
-                dx, dy = -dx, -dy
-            self._scroll_pixels(dx, dy)
-            event.accept()
-            return
-
-        angle = event.angleDelta()
-        if angle.isNull():
+        """Scroll by pixels on the ScrollPerPixel bars, from either channel."""
+        steps = self._wheel.pixel_steps(event)
+        if steps is None:
             super().wheelEvent(event)
             return
-
-        scale = _WHEEL_PIXELS_PER_NOTCH / 120.0
-        if event.inverted():
-            scale = -scale
-        steps = [0, 0]
-        for axis, delta in enumerate((angle.x(), angle.y())):
-            if delta == 0:
-                continue
-            remainder = self._wheel_remainder[axis]
-            if remainder and delta * remainder < 0:
-                remainder = 0.0
-            remainder += delta * scale
-            steps[axis] = int(remainder)
-            self._wheel_remainder[axis] = remainder - steps[axis]
         self._scroll_pixels(steps[0], steps[1])
         event.accept()
 
@@ -163,26 +136,119 @@ class ArchiveList(QtWidgets.QListView):
 
     # --- viewport anchors ---------------------------------------------------
 
-    def top_visible_row(self) -> int:
-        """The model row at the viewport's top edge, or -1 when none.
+    def top_visible_order(self) -> int:
+        """The DFS order of the row at the viewport's top edge, or -1.
 
-        Filtered-out rows are never laid out, so the item under the
-        viewport's top-left pixel is the topmost *visible* row; a row
-        scrolled partly off the top still owns that pixel.  An empty or not-
-        yet-laid-out view returns -1.
+        Hidden rows are never laid out, so the item under the viewport's
+        top-left pixel is the topmost visible row; a row scrolled partly off
+        the top still owns that pixel.  Orders don't survive a mode switch (the
+        whole tree is rebuilt).
         """
-        if self.model() is None:
+        model = self.model()
+        if not isinstance(model, ArchiveListModel):
             return -1
         index = self.indexAt(QtCore.QPoint(0, 0))
-        return index.row() if index.isValid() else -1
+        if not index.isValid():
+            return -1
+        return model.order_of_index(index)
 
-    def scroll_to_row(
-        self, row: int, hint: QtWidgets.QAbstractItemView.ScrollHint
+    def scroll_to_index(
+        self, index: QtCore.QModelIndex, hint: QtWidgets.QAbstractItemView.ScrollHint
     ) -> None:
-        """Scroll the viewport so the given model row sits at *hint*."""
-        if self.model() is None:
-            return
-        self.scrollTo(self.model().index(row, 0), hint)
+        if index.isValid():
+            self.scrollTo(index, hint)
+
+    # --- filtering ----------------------------------------------------------
+
+    def apply_visibility(
+        self, entry_visible: Callable[[int], bool]
+    ) -> list[tuple[QtCore.QModelIndex, int, bool, bool]]:
+        """Run the full visibility pass; return the walk's node rows.
+
+        Each row is ``(index, order, visible, is_entry)`` in DFS order, with
+        the matching ``setRowHidden`` already applied (directories included:
+        a group with no visible descendant hides itself).  Updates are
+        coalesced behind one repaint.
+        """
+        model = self.model()
+        if not isinstance(model, ArchiveListModel):
+            return []
+        rows = model.visibility_map(entry_visible)
+        self.setUpdatesEnabled(False)
+        try:
+            for index, _order, visible, _is_entry in rows:
+                self.setRowHidden(index.row(), index.parent(), not visible)
+        finally:
+            self.setUpdatesEnabled(True)
+        return rows
+
+    def update_entry_visibility(
+        self, key: int, entry_visible: Callable[[int], bool]
+    ) -> bool | None:
+        """Re-apply the predicate to one entry and its ancestor chain.
+
+        The incremental path for probe arrivals mid-scan: the entry row and,
+        bottom-up, its directories (a group shows when any descendant
+        shows).  Returns the entry's new visibility when it changed, else
+        ``None`` -- directories move no entry count.
+        """
+        model = self.model()
+        if not isinstance(model, ArchiveListModel):
+            return None
+        index = model.index_for_key(key)
+        if not index.isValid():
+            return None
+        visible = entry_visible(key)
+        changed = self.isRowHidden(index.row(), index.parent()) == visible
+        if not changed:
+            return None
+        self.setRowHidden(index.row(), index.parent(), not visible)
+        # Propagate upward until an ancestor's own state stands: above it,
+        # nothing can have moved either.
+        parent = index.parent()
+        while parent.isValid():
+            any_child = False
+            for row in range(model.rowCount(parent)):
+                if not self.isRowHidden(row, parent):
+                    any_child = True
+                    break
+            if self.isRowHidden(parent.row(), parent.parent()) == (not any_child):
+                break
+            self.setRowHidden(parent.row(), parent.parent(), not any_child)
+            parent = parent.parent()
+        return visible
+
+    # --- selection ----------------------------------------------------------
+
+    def selected_keys(self) -> list[int]:
+        """Entry keys for the selection; a directory contributes its subtree."""
+        model = self.model()
+        if not isinstance(model, ArchiveListModel):
+            return []
+        keys: set[int] = set()
+        for index in self.selectedIndexes():
+            keys.update(model.descendant_keys(index))
+        return sorted(keys)
+
+    def export_selection(self) -> tuple[list[int], bool]:
+        """The Export request for the selection: ``(keys, single_file)``.
+
+        One selected entry node is a single-file export (save dialog);
+        several entries, or any directory node, expand to the full key set
+        for a directory export.  An empty selection returns ``([], False)``.
+        """
+        model = self.model()
+        if not isinstance(model, ArchiveListModel):
+            return [], False
+        indexes = list(self.selectedIndexes())
+        if len(indexes) == 1:
+            ref = model.entry_ref(indexes[0])
+            if ref is not None:
+                return [ref[1]], True
+        keys: set[int] = set()
+        for index in indexes:
+            keys.update(model.descendant_keys(index))
+        return sorted(keys), False
 
     # --- binding ------------------------------------------------------------
 
@@ -193,22 +259,68 @@ class ArchiveList(QtWidgets.QListView):
             self.setModel(None)
             return
         model = ArchiveListModel(source, self)
-        model.max_width_changed.connect(self._relayout_uniform_width)
-        self.setItemDelegate(_UniformWidthDelegate(self))
+        model.max_width_changed.connect(self._relayout_width)
+        model.set_indentation(self.indentation())
         self.setModel(model)
+        self.header().resizeSection(0, model.content_width())
         # setModel builds the selection model; connect only after it exists.
         selection = self.selectionModel()
         if selection is not None:
             selection.currentChanged.connect(self._on_current_changed)
+            selection.selectionChanged.connect(self._on_selection_changed)
 
-    def _relayout_uniform_width(self) -> None:
-        """Re-sample the uniform row width after the tracked maximum moves.
+    def set_grouped(self, grouped: bool) -> None:
+        """Switch the current model between flat and directory grouping.
 
-        ``doItemsLayout`` clears QListView's cached item size, so the next
-        layout re-reads the delegate hint -- now the model's new widest
-        width -- and the horizontal range follows.
+        Entry keys carry across the reset explicitly (ancestors expanded,
+        the first kept current without collapsing the multi-selection);
+        with nothing selected the tree resets empty and collapsed.  The
+        viewport returns to the top.
         """
-        self.doItemsLayout()
+        model = self.model()
+        if not isinstance(model, ArchiveListModel):
+            return
+        keys = self.selected_keys()
+        model.set_grouped(grouped)
+        selection = self.selectionModel()
+        if selection is None:
+            return
+        flags = (
+            QtCore.QItemSelectionModel.SelectionFlag.Select
+            | QtCore.QItemSelectionModel.SelectionFlag.Rows
+        )
+        selection.clearSelection()
+        if not keys:
+            self.setCurrentIndex(QtCore.QModelIndex())
+            self.collapseAll()
+            self._scroll_to_top()
+            return
+        for key in keys:
+            index = model.index_for_key(key)
+            if index.isValid():
+                selection.select(index, flags)
+                parent = index.parent()
+                while parent.isValid():
+                    self.expand(parent)
+                    parent = parent.parent()
+        first = model.index_for_key(keys[0])
+        if first.isValid():
+            # NoUpdate moves only the current index: the view-level
+            # setCurrentIndex would collapse the restored multi-selection.
+            selection.setCurrentIndex(
+                first, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate
+            )
+        self._scroll_to_top()
+
+    def _scroll_to_top(self) -> None:
+        self.verticalScrollBar().setValue(0)
+        self.horizontalScrollBar().setValue(0)
+
+    def _relayout_width(self) -> None:
+        """Apply the tracked column width directly."""
+        model = self.model()
+        if isinstance(model, ArchiveListModel):
+            self.header().resizeSection(0, model.content_width())
         self.viewport().update()
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
@@ -219,54 +331,61 @@ class ArchiveList(QtWidgets.QListView):
                 model.remeasure_all()
         super().changeEvent(event)
 
-    def _key_name(self, row: int) -> tuple[int, str]:
-        assert self._source is not None
-        return self._source.entry_at(row).key, self._source.display_name(row)
-
     # --- selection handlers -------------------------------------------------
+
+    def _entry_pair(self, index: QtCore.QModelIndex) -> tuple[int, str] | None:
+        model = self.model()
+        if not isinstance(model, ArchiveListModel):
+            return None
+        ref = model.entry_ref(index)
+        if ref is None:
+            return None  # directory node: no bytes, no preview/open
+        return ref[1], model.display_name(index)
 
     def _on_current_changed(
         self, current: QtCore.QModelIndex, previous: QtCore.QModelIndex
     ) -> None:
         del previous
-        if not current.isValid() or self._source is None:
+        if self._source is None:
             return
-        key, name = self._key_name(current.row())
-        self.preview_entry.emit(current.row(), key, name)
+        pair = self._entry_pair(current)
+        if pair is not None:
+            self.preview_entry.emit(pair[0], pair[1])
 
     def _on_double_clicked(self, index: QtCore.QModelIndex) -> None:
-        if not index.isValid() or self._source is None:
-            return
-        key, name = self._key_name(index.row())
-        self.open_entry.emit(index.row(), key, name)
+        pair = self._entry_pair(index)
+        if pair is not None:
+            self.open_entry.emit(pair[0], pair[1])
+
+    def _on_selection_changed(
+        self, selected: QtCore.QItemSelection, deselected: QtCore.QItemSelection
+    ) -> None:
+        del selected, deselected
+        self.selection_changed.emit()
 
     # --- context menu -------------------------------------------------------
-
-    def _selected_rows(self) -> list[int]:
-        return sorted({index.row() for index in self.selectedIndexes()})
 
     def _show_context_menu(self, position: QtCore.QPoint) -> None:
         if self._source is None:
             return
-        rows = self._selected_rows()
-        if not rows:
+        keys = self.selected_keys()
+        if not keys:
             return
 
         menu = QtWidgets.QMenu(self)
 
-        menu.addAction("Extract", lambda: self.extract.emit(rows, True))
-        menu.addAction("Extract Raw", lambda: self.extract.emit(rows, False))
+        menu.addAction("Extract", lambda: self.extract.emit(keys, True))
+        menu.addAction("Extract Raw", lambda: self.extract.emit(keys, False))
         menu.addSeparator()
 
         for viewer_name in registry.viewer_names():
             info = registry.info_for(viewer_name)
             label = info.display_name if info is not None else viewer_name
-            menu.addAction(f"Open in {label}", _open_handler(self, viewer_name, rows))
+            menu.addAction(f"Open in {label}", _open_handler(self, viewer_name, keys))
 
         menu.exec(self.viewport().mapToGlobal(position))
 
-    def _open_with(self, viewer_name: str, rows: list[int]) -> None:
+    def _open_with(self, viewer_name: str, keys: list[int]) -> None:
         assert self._source is not None
-        for row in rows:
-            key, name = self._key_name(row)
-            self.open_entry_with.emit(row, key, name, viewer_name)
+        for key in keys:
+            self.open_entry_with.emit(key, self._source.display_name(key), viewer_name)

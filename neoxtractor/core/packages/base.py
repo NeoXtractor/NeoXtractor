@@ -69,7 +69,6 @@ class NameSource(StrEnum):
     NXFN = "nxfn"                  # plaintext name table inside the npk
     SIDECAR = "sidecar"            # plaintext name from a sidecar name list
     RESID32 = "resid32"            # recovered via thd plus a name dictionary
-    CONTENT_HASH = "content_hash"  # hex of the 16B hash standing in for a name
     MAP = "map"                    # user-provided name_map override
     NONE = "none"
 

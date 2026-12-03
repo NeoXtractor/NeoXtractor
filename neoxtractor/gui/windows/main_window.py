@@ -117,6 +117,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.list_widget.open_entry.connect(self._on_open)
         self.list_widget.open_entry_with.connect(self._on_open_with)
         self.list_widget.extract.connect(self._on_extract)
+        self.list_widget.selection_changed.connect(self._update_export_enabled)
         control_layout.addWidget(self.list_widget, stretch=1)
 
         control_layout.addLayout(self._build_filter_section())
@@ -253,6 +254,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.unload_action.triggered.connect(self.unload_archive)
         file_menu.addAction(self.unload_action)
 
+        self.export_action = QtGui.QAction("Export", self)
+        self.export_action.setStatusTip("Export the selected entries.")
+        self.export_action.setEnabled(False)
+        self.export_action.triggered.connect(self._on_export_selected)
+        file_menu.addAction(self.export_action)
+
+        self.export_all_action = QtGui.QAction("Export All", self)
+        self.export_all_action.setStatusTip("Export every entry of the archive.")
+        self.export_all_action.setEnabled(False)
+        self.export_all_action.triggered.connect(self._on_export_all)
+        file_menu.addAction(self.export_all_action)
+
         file_menu.addSeparator()
 
         config_action = QtGui.QAction(
@@ -281,7 +294,26 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda: SettingsWindow(self.settings_manager, self).exec()
         )
 
-        tools_menu = QtWidgets.QMenu("Tools", self)
+        view_menu = self.menuBar().addMenu("View")
+        self.view_flat_action = QtGui.QAction("Flat List", self, checkable=True)
+        self.view_flat_action.setChecked(True)
+        self.view_grouped_action = QtGui.QAction("Directory Tree", self, checkable=True)
+        group = QtGui.QActionGroup(self)
+        group.addAction(self.view_flat_action)
+        group.addAction(self.view_grouped_action)
+        self.view_flat_action.triggered.connect(lambda: self._set_view_grouped(False))
+        self.view_grouped_action.triggered.connect(lambda: self._set_view_grouped(True))
+        view_menu.addAction(self.view_flat_action)
+        view_menu.addAction(self.view_grouped_action)
+        view_menu.addSeparator()
+        view_menu.addAction(
+            "Expand All", lambda: self.list_widget.expandAll()
+        )
+        view_menu.addAction(
+            "Collapse All", lambda: self.list_widget.collapseAll()
+        )
+
+        tools_menu = QtWidgets.QMenu("Viewers", self)
         for info in viewer_registry.list_viewers():
             tools_menu.addAction(info.display_name, _show_tab_handler(self, info.name))
         self.menuBar().addMenu(tools_menu)
@@ -495,6 +527,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._archive = result.archive
         self._source = ArchiveSource(result.archive)
         self.list_widget.set_source(self._source)
+        # A fresh model starts flat; re-apply the View menu's current mode.
+        self.list_widget.set_grouped(self.view_grouped_action.isChecked())
         self.setWindowTitle(f"NeoXtractor - {base}")
         self.unload_action.setEnabled(True)
         self._apply_filter()
@@ -541,6 +575,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._filter_visible_count = 0
         self.setWindowTitle("NeoXtractor")
         self.unload_action.setEnabled(False)
+        self.export_action.setEnabled(False)
+        self.export_all_action.setEnabled(False)
         self.statusBar().clearMessage()
         self._status_summary = ""
         get_logger().info("Archive unloaded.")
@@ -636,9 +672,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     unreadable=outcome.unreadable,
                 )
                 if list_model is not None:
-                    list_model.refresh_row(key)
-                if content_can_hide and self._update_row_visibility(key):
-                    visibility_changed = True
+                    list_model.refresh_entry(key)
+                if content_can_hide:
+                    new_state = self._update_row_visibility(key)
+                    if new_state is not None:
+                        visibility_changed = True
+                        self._filter_visible_count += 1 if new_state else -1
                 if self._waiting_key == key and self._archive is not None:
                     self._waiting_key = None
                     extension = self._source.usable_extension(key)
@@ -683,11 +722,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # --- selection / preview ------------------------------------------------
 
-    def _on_preview(self, row: int, key: int, name: str) -> None:
+    def _on_preview(self, key: int, name: str) -> None:
         if self._source is None or self._archive is None:
             return
-        extension = self._source.usable_extension(row)
-        if extension or self._source.is_probed(row):
+        extension = self._source.usable_extension(key)
+        if extension or self._source.is_probed(key):
             self._waiting_key = None
             self.preview_widget.set_entry(self._archive, key, name, extension)
         else:
@@ -695,14 +734,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.preview_widget.set_waiting(name)
 
     def _pick_viewer(
-        self, row: int, key: int, viewer_name: str | None
+        self, key: int, viewer_name: str | None
     ) -> viewer_registry.ViewerInfo | None:
         """Resolve the ViewerInfo for one entry: explicit choice, extension,
         or content-chosen fallback (header read once, then released)."""
         if viewer_name is not None:
             return viewer_registry.info_for(viewer_name)
         assert self._source is not None and self._archive is not None
-        extension = self._source.usable_extension(row)
+        extension = self._source.usable_extension(key)
         if extension:
             info = viewer_registry.find_specialist(extension)
             if info is not None:
@@ -714,7 +753,7 @@ class MainWindow(QtWidgets.QMainWindow):
             is_text = not head_is_binary(stream)
         return viewer_registry.find_viewer_class(extension, is_text=is_text)
 
-    def _open_in(self, row: int, key: int, name: str, viewer_name: str | None) -> None:
+    def _open_in(self, key: int, name: str, viewer_name: str | None) -> None:
         if self._archive is None:
             return
         # EOFError subclasses (MissingIndexedResourceError) cover MISSING;
@@ -722,7 +761,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # decoded read surfaces (PayloadDecodeError) or a reference the
         # format cannot resolve.  None may escape this slot unreported.
         try:
-            info = self._pick_viewer(row, key, viewer_name)
+            info = self._pick_viewer(key, viewer_name)
             if info is None:
                 QtWidgets.QMessageBox.warning(
                     self, "No Viewer", f"No viewer available for {name!r}."
@@ -738,11 +777,11 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         window.show()
 
-    def _on_open(self, row: int, key: int, name: str) -> None:
-        self._open_in(row, key, name, None)
+    def _on_open(self, key: int, name: str) -> None:
+        self._open_in(key, name, None)
 
-    def _on_open_with(self, row: int, key: int, name: str, viewer_name: str) -> None:
-        self._open_in(row, key, name, viewer_name)
+    def _on_open_with(self, key: int, name: str, viewer_name: str) -> None:
+        self._open_in(key, name, viewer_name)
 
     def _tab_window(self, viewer_name: str) -> ViewerTabWindow:
         cached = self._viewer_windows.get(viewer_name)
@@ -756,14 +795,50 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # --- extraction ---------------------------------------------------------
 
-    def _on_extract(self, rows: list[int], decoded: bool) -> None:
+    def _on_extract(self, keys: list[int], decoded: bool) -> None:
         if self._source is None or self._archive is None:
             return
-        pairs = [(self._source.entry_at(row).key, self._source.display_name(row)) for row in rows]
+        pairs = [(key, self._source.display_name(key)) for key in keys]
         if len(pairs) == 1:
             export_single(self, self._archive, pairs[0][0], pairs[0][1], decoded)
         else:
             export_many(self, self._archive, pairs, decoded)
+
+    def _update_export_enabled(self) -> None:
+        """Export needs an archive plus a selection; Export All the archive."""
+        loaded = self._archive is not None
+        self.export_all_action.setEnabled(loaded)
+        has_selection = loaded and bool(self.list_widget.export_selection()[0])
+        self.export_action.setEnabled(has_selection)
+
+    def _on_export_selected(self) -> None:
+        """File-menu Export: one entry saves as a file, a selection or a
+        directory node exports as a directory (decoded)."""
+        if self._source is None or self._archive is None:
+            return
+        keys, single_file = self.list_widget.export_selection()
+        if not keys:
+            return
+        if single_file:
+            export_single(self, self._archive, keys[0], self._source.display_name(keys[0]), True)
+        else:
+            self._on_extract(keys, True)
+
+    def _on_export_all(self) -> None:
+        if self._source is None or self._archive is None:
+            return
+        keys = list(range(len(self._source)))
+        self._on_extract(keys, True)
+
+    def _set_view_grouped(self, grouped: bool) -> None:
+        """Switch the list between flat and directory modes.
+
+        The model reset clears every hidden row, so the active filter is
+        re-applied over the new tree right after the switch.
+        """
+        self.list_widget.set_grouped(grouped)
+        self._apply_filter()
+        self._update_export_enabled()
 
     # --- filtering ----------------------------------------------------------
 
@@ -794,51 +869,48 @@ class MainWindow(QtWidgets.QMainWindow):
         source = self._source
         if source is None:
             return
-        anchor = self.list_widget.top_visible_row()
+        anchor = self.list_widget.top_visible_order()
         total = len(source)
-        visible: list[int] = []
-        self.list_widget.setUpdatesEnabled(False)
-        try:
-            for row in range(total):
-                hidden = not self._filter.matches(source, row)
-                self.list_widget.setRowHidden(row, hidden)
-                if not hidden:
-                    visible.append(row)
-        finally:
-            self.list_widget.setUpdatesEnabled(True)
-        self._filter_visible_count = len(visible)
-        self._reposition_after_filter(anchor, visible)
-        self._update_filter_count(total, len(visible))
+        rows = self.list_widget.apply_visibility(
+            lambda key: self._filter.matches(source, key)
+        )
+        visible_entries = [row for row in rows if row[3] and row[2]]
+        # The anchor may land on a visible directory: groups scroll with
+        # their own rows, only the count speaks in entries.
+        visible_all = [row for row in rows if row[2]]
+        self._filter_visible_count = len(visible_entries)
+        self._reposition_after_filter(anchor, visible_all)
+        self._update_filter_count(total, len(visible_entries))
+        self._update_export_enabled()
 
-    def _reposition_after_filter(self, anchor: int, visible: list[int]) -> None:
+    def _reposition_after_filter(
+        self, anchor: int, visible: list[tuple[QtCore.QModelIndex, int, bool, bool]]
+    ) -> None:
         """Scroll to the anchor's neighbourhood within the surviving rows."""
         if not visible:
             # Nothing matches: leave the viewport where it is.
             return
         hint = QtWidgets.QAbstractItemView.ScrollHint
-        at_or_below = next((row for row in visible if row >= anchor), None)
+        at_or_below = next((row for row in visible if row[1] >= anchor), None)
         if at_or_below is not None:
-            self.list_widget.scroll_to_row(at_or_below, hint.PositionAtTop)
+            self.list_widget.scroll_to_index(at_or_below[0], hint.PositionAtTop)
             return
-        above = [row for row in visible if row < anchor]
-        self.list_widget.scroll_to_row(above[-1], hint.PositionAtBottom)
+        above = [row for row in visible if row[1] < anchor]
+        self.list_widget.scroll_to_index(above[-1][0], hint.PositionAtBottom)
 
-    def _update_row_visibility(self, row: int) -> bool:
-        """Re-apply the filter to one row; return whether visibility changed.
+    def _update_row_visibility(self, key: int) -> bool | None:
+        """Re-apply the filter to one entry (and its group rows).
 
-        The incremental path for probe results landing mid-scan: it keeps
-        the running visible count exact; the caller refreshes the label
-        once per batch.
+        The incremental path for probe results landing mid-scan: returns the
+        entry's new visibility when it changed, else None; the caller keeps
+        the running count and refreshes the label once per batch.
         """
         source = self._source
         if source is None:
-            return False
-        hidden = not self._filter.matches(source, row)
-        if hidden == self.list_widget.isRowHidden(row):
-            return False
-        self.list_widget.setRowHidden(row, hidden)
-        self._filter_visible_count += -1 if hidden else 1
-        return True
+            return None
+        return self.list_widget.update_entry_visibility(
+            key, lambda key_: self._filter.matches(source, key_)
+        )
 
     def _update_filter_count(self, total: int, shown: int) -> None:
         """Show "Showing M of N" in the status bar while rows are hidden."""
