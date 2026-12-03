@@ -16,6 +16,7 @@ if ROOT not in sys.path:
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+from id5mapping import index_container
 from id5mapping.paths.path_restore import xxh32 as h32
 
 DEFAULT_MAP = os.path.join(HERE, "vfs_path_map.json")
@@ -212,21 +213,24 @@ def build_from_paths(paths: list[str], out_path: str) -> None:
                       dir_off, ngt_off, didx_off, pbuf_off, ebuf_off, ovf_off,
                       int(time.time()))
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    raw = b"".join([
+        hdr,
+        dtab.tobytes(),
+        slot_rec.tobytes(),
+        slot_gid.tobytes(),
+        slot_dir.tobytes(),
+        ngtab.tobytes(),
+        didx.tobytes(),
+        bytes(pbuf),
+        bytes(ebuf),
+        ovf_arr.tobytes(),
+        ovf_dir.tobytes(),
+        ovf_ent.tobytes(),
+    ])
     with open(out_path, "wb") as f:
-        f.write(hdr)
-        f.write(dtab.tobytes())
-        f.write(slot_rec.tobytes())
-        f.write(slot_gid.tobytes())
-        f.write(slot_dir.tobytes())
-        f.write(ngtab.tobytes())
-        f.write(didx.tobytes())
-        f.write(bytes(pbuf))
-        f.write(bytes(ebuf))
-        f.write(ovf_arr.tobytes())
-        f.write(ovf_dir.tobytes())
-        f.write(ovf_ent.tobytes())
-    print("output %s %d bytes (%.1fs)"
-          % (out_path, os.path.getsize(out_path), time.time() - t0), flush=True)
+        f.write(index_container.compress(raw))
+    print("output %s %d bytes (raw %d, %.1fs)"
+          % (out_path, os.path.getsize(out_path), len(raw), time.time() - t0), flush=True)
 
 
 def verify(map_path: str, out_path: str, samples: int) -> None:

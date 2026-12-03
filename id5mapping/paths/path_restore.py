@@ -28,6 +28,7 @@ from datetime import datetime
 
 from core.logger import get_logger
 from core.utils import get_application_path
+from id5mapping import index_container
 
 SEED_KEY = 163
 SEED_ITEM = 16361
@@ -115,6 +116,8 @@ class PathHashIndex:
     def __init__(self, path: str):
         with open(path, "rb") as handle:
             data = handle.read()
+        if index_container.is_container(data):
+            data, _build_time = index_container.decompress(data)
         header = struct.unpack(HDR_FMT, data[:HDR_LEN])
         (magic, self.n, self.m, self.bucket_count, self.seed_g, self.seed_f,
          _groups, self.dir_count, self.overflow_count, dtab_off, slot_off,

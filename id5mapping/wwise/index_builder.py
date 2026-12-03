@@ -22,10 +22,10 @@ import json
 import os
 import struct
 import time
-import zlib
 
 from core.logger import get_logger
 from core.utils import get_application_path
+from id5mapping import index_container
 
 from .hashes import fnv1
 
@@ -37,8 +37,9 @@ _JSON_FILE_NAME = "wwise_event_hash_index.json"
 _GZ_FILE_NAME = _JSON_FILE_NAME + ".gz"
 
 # Binary layout (compact successor of the JSON index, same idea as the
-# NXTR path index): magic + zlib'ed sorted u32 hashes, name offsets and pool.
-BIN_MAGIC = b"NXWE\0\0\0\0"
+# NXTR path index): shared container header (see id5mapping.index_container),
+# then zstd'ed sorted u32 hashes, name offsets and pool.
+BIN_MAGIC = index_container.MAGIC
 
 
 def bundled_index_path() -> str | None:
@@ -85,14 +86,12 @@ def load_event_names(path: str) -> list[str]:
 
 
 def load_binary_events(path: str) -> dict[int, str]:
-    """Read the compact binary index (`NXWE`): zlib'ed hashes + name pool."""
+    """Read the compact binary index: shared container + hash/name pool."""
     with open(path, "rb") as handle:
-        magic, _build_time, raw_len = struct.unpack("<8s2I", handle.read(16))
-        if magic != BIN_MAGIC:
-            raise ValueError(f"Not a NXWE index: {path}")
-        payload = zlib.decompress(handle.read())
-    if len(payload) != raw_len:
-        raise ValueError(f"Truncated NXWE index: {path}")
+        data = handle.read()
+    if not index_container.is_container(data):
+        raise ValueError(f"Not a Wwise event index: {path}")
+    payload, _build_time = index_container.decompress(data)
     count, pool_len = struct.unpack("<2I", payload[:8])
     body = payload[8:]
     hashes = struct.unpack_from(f"<{count}I", body, 0)
@@ -121,12 +120,11 @@ def save_binary_events(events: dict[int, str], path: str) -> int:
         + struct.pack(f"<{len(items) + 1}I", *offsets)
         + bytes(pool)
     )
-    compressed = zlib.compress(payload, 9)
+    data = index_container.compress(payload)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as handle:
-        handle.write(struct.pack("<8s2I", BIN_MAGIC, int(time.time()), len(payload)))
-        handle.write(compressed)
-    return 16 + len(compressed)
+        handle.write(data)
+    return len(data)
 
 
 def load_index_events(path: str) -> dict[int, str]:
