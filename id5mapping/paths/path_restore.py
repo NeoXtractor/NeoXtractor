@@ -23,10 +23,12 @@ import copy
 import marshal
 import os
 import struct
+from collections.abc import Iterator
 from datetime import datetime
 
 from core.logger import get_logger
 from core.utils import get_application_path
+from id5mapping import index_container
 
 SEED_KEY = 163
 SEED_ITEM = 16361
@@ -114,6 +116,8 @@ class PathHashIndex:
     def __init__(self, path: str):
         with open(path, "rb") as handle:
             data = handle.read()
+        if index_container.is_container(data):
+            data, _build_time = index_container.decompress(data)
         header = struct.unpack(HDR_FMT, data[:HDR_LEN])
         (magic, self.n, self.m, self.bucket_count, self.seed_g, self.seed_f,
          _groups, self.dir_count, self.overflow_count, dtab_off, slot_off,
@@ -171,8 +175,24 @@ class PathHashIndex:
                 hi = mid - 1
         return lo
 
-    def lookup(self, key: int, item: int | None) -> str | None:
-        """Return the path whose double hash is ``(key, item)``, else None."""
+    def lookup(self, key: int, item: int | None, *, package: str | None = None) -> str | None:
+        """Return the matching path, using the package of its THFB row when given."""
+        fallback = None
+        for path in self._paths_for_key(key):
+            relative = rel_of(path)
+            data = relative.encode()
+            if xxh32(data, SEED_KEY) != key:
+                continue
+            if item is not None and xxh32(data, SEED_ITEM) != item:
+                continue
+            path_package = path.split("/", 1)[0] if "/" in path else "inroot"
+            if package is None or path_package == package:
+                return path
+            if fallback is None and item is not None:
+                fallback = relative if package == "inroot" else f"{package}/{relative}"
+        return fallback
+
+    def _paths_for_key(self, key: int) -> Iterator[str]:
         key_bytes = struct.pack("<I", key)
         g = xxh32(key_bytes, self.seed_g)
         f = xxh32(key_bytes, self.seed_f)
@@ -180,9 +200,7 @@ class PathHashIndex:
         slot = (g % self.m + (self.dtab[bucket] * (f % self.m)) % self.m) % self.m
         offset = self.slot_rec[slot]
         if offset != EMPTY:
-            path = self._path(self.slot_dir[slot], self.slot_gid[slot], offset)
-            if item is None or xxh32(rel_of(path).encode(), SEED_ITEM) == item:
-                return path
+            yield self._path(self.slot_dir[slot], self.slot_gid[slot], offset)
 
         lo, hi = 0, self.overflow_count
         while lo < hi:
@@ -192,11 +210,8 @@ class PathHashIndex:
             else:
                 hi = mid
         while lo < self.overflow_count and self.ovf_key[lo] == key:
-            path = self._path(self.ovf_dir[lo], self._overflow_gid(lo), self.ovf_off[lo])
-            if item is None or xxh32(rel_of(path).encode(), SEED_ITEM) == item:
-                return path
+            yield self._path(self.ovf_dir[lo], self._overflow_gid(lo), self.ovf_off[lo])
             lo += 1
-        return None
 
 
 _index_cache: list[PathHashIndex | None] = []
@@ -380,7 +395,7 @@ def restore_archive_paths(reader, thy_paths=None) -> int:
     if index is not None:
         candidates = list(thy_paths) if thy_paths else _thy_candidates(idx_path)
 
-        by_md5: dict[str, list[str]] = {}
+        by_md5: dict[str, dict[str, None]] = {}
         for thy_path in candidates:
             try:
                 rows = _read_thy_rows(thy_path)
@@ -391,11 +406,9 @@ def restore_archive_paths(reader, thy_paths=None) -> int:
             for key, item, md5 in rows:
                 if item is None:
                     continue
-                path = index.lookup(key, item)
+                path = index.lookup(key, item, package=stem)
                 if path:
-                    paths = by_md5.setdefault(md5, [])
-                    if path not in paths:
-                        paths.append(path)
+                    by_md5.setdefault(md5, {})[path] = None
                     found += 1
             get_logger().info(
                 "Path restore: %d/%d rows resolved from %s",
@@ -404,28 +417,44 @@ def restore_archive_paths(reader, thy_paths=None) -> int:
                 os.path.basename(thy_path),
             )
 
+        indices = getattr(reader, "indices", ())
+        prior_aliases = {}
+        for old_row, record in enumerate(indices):
+            parent = getattr(record, "_vfs_alias_of", None)
+            if parent is not None:
+                prior_aliases.setdefault(id(parent), {})[record.filename] = (old_row, record)
+
         new_indices = []
         positions: dict[int, int] = {}
         alias_rows = 0
-        for old_row, record in enumerate(getattr(reader, "indices", ())):
-            paths = by_md5.get(getattr(record, "raw_hash_hex", ""))
-            new_row = len(new_indices)
-            positions[old_row] = new_row
-            new_indices.append(record)
-            if not paths:
+        for old_row, record in enumerate(indices):
+            if getattr(record, "_vfs_alias_of", None) is not None:
                 continue
-            if record.filename != paths[0]:
-                record.filename = paths[0]
+            paths = iter(by_md5.get(getattr(record, "raw_hash_hex", ""), ()))
+            previous = prior_aliases.get(id(record), {})
+            positions[old_row] = len(new_indices)
+            new_indices.append(record)
+            primary = next(paths, None)
+            if primary is None:
+                paths = iter(previous)
+            elif record.filename != primary:
+                record.filename = primary
                 restored += 1
             # One content md5 can be referenced by several VFS paths; list each
             # of them so both names are visible and exported.
-            for alias in paths[1:]:
-                duplicate = copy.copy(record)
-                duplicate.filename = alias
+            for alias in paths:
+                old_alias = previous.get(alias)
+                if old_alias is None:
+                    duplicate = copy.copy(record)
+                    duplicate.filename = alias
+                    duplicate._vfs_alias_of = record
+                    alias_rows += 1
+                else:
+                    alias_position, duplicate = old_alias
+                    positions[alias_position] = len(new_indices)
                 new_indices.append(duplicate)
-                alias_rows += 1
 
-        if alias_rows:
+        if alias_rows or prior_aliases:
             reader.indices = new_indices
             entries = getattr(reader, "entries", None)
             if entries:
@@ -436,10 +465,11 @@ def restore_archive_paths(reader, thy_paths=None) -> int:
                 }
             if hasattr(reader, "file_count"):
                 reader.file_count = len(new_indices)
-            get_logger().info(
-                "Path restore: %d alias row(s) added for shared content md5",
-                alias_rows,
-            )
+            if alias_rows:
+                get_logger().info(
+                    "Path restore: %d alias row(s) added for shared content md5",
+                    alias_rows,
+                )
 
     # `script` modules carry their own path; use it where the tables did not.
     if stem == "script":
