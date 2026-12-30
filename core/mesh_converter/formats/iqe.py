@@ -111,45 +111,48 @@ def convert(mesh: MeshData) -> bytes:
     else:
         old2new = {}
 
-    # Single mesh without sub-mesh data
-    iqe_lines.append("mesh mesh0\n")
-    iqe_lines.append('material "mesh0Mat"\n')
-    iqe_lines.append("\n")
-    # Write vertex positions
-    for x, y, z in mesh.mesh.position:
-        iqe_lines.append(f"vp {-x} {y} {z}\n")
-    iqe_lines.append("\n")
+    geometry = mesh.mesh
+    for part, (vertices, faces, slot) in enumerate(geometry.parts()):
+        name = geometry.material_name(slot, f"mesh{slot}Mat")
+        iqe_lines.append(f'mesh mesh{part}\nmaterial "{name}"\n\n')
+        # IQE face indices are local to each mesh. Include any shared vertices
+        # referenced by this part and remap every associated attribute together.
+        indices = list(range(vertices.start, vertices.stop))
+        local = {index: i for i, index in enumerate(indices)}
+        triangles = geometry.face[faces]
+        for triangle in triangles:
+            for index in triangle:
+                if not 0 <= index < len(geometry.position):
+                    raise ValueError("IQE face vertex out of bounds")
+                if index not in local:
+                    local[index] = len(indices)
+                    indices.append(index)
 
-    for x, y, z in mesh.mesh.normal:
-        iqe_lines.append(f"vn {-x} {y} {z}\n")
-    iqe_lines.append("\n")
-
-    # Write UV coordinates
-    if mesh.has_uvs:
-        for u, v in mesh.mesh.uv:
-            iqe_lines.append(f"vt {u} {1 - v}\n")
+        for i in indices:
+            x, y, z = geometry.position[i]
+            iqe_lines.append(f"vp {-x} {y} {z}\n")
         iqe_lines.append("\n")
-
-    # Write vertex bone weights
-    if mesh.has_bones:
-        for i, bone_indices in enumerate(mesh.bones.joints):
-            iqe_lines.append("vb")
-            for j in range(min(4, len(bone_indices))):
-                v = bone_indices[j]
-                if v in (255, 65535):  # Invalid bone index
-                    break
-                v = old2new.get(v, v)  # Map old bone index to new index
-                w = (
-                    mesh.bones.weights[i][j]
-                    if i < len(mesh.bones.weights) and j < len(mesh.bones.weights[i])
-                    else 0.0
-                )
-                iqe_lines.append(f" {v} {w}")
+        if len(geometry.normal) == len(geometry.position):
+            for i in indices:
+                x, y, z = geometry.normal[i]
+                iqe_lines.append(f"vn {-x} {y} {z}\n")
             iqe_lines.append("\n")
+        if mesh.has_uvs:
+            for i in indices:
+                u, v = geometry.uv[i]
+                iqe_lines.append(f"vt {u} {1 - v}\n")
+            iqe_lines.append("\n")
+        if mesh.has_bones:
+            for i in indices:
+                iqe_lines.append("vb")
+                if i < len(mesh.bones.joints) and i < len(mesh.bones.weights):
+                    for joint, weight in zip(mesh.bones.joints[i][:4], mesh.bones.weights[i][:4]):
+                        if joint in old2new and weight > 0:
+                            iqe_lines.append(f" {old2new[joint]} {weight}")
+                iqe_lines.append("\n")
+            iqe_lines.append("\n")
+        for a, b, c in triangles:
+            iqe_lines.append(f"fm {local[c]} {local[a]} {local[b]}\n")
         iqe_lines.append("\n")
-
-    # Write faces
-    for v1, v2, v3 in mesh.mesh.face:
-        iqe_lines.append(f"fm {v3} {v1} {v2}\n")
 
     return "".join(iqe_lines).encode("utf-8")
