@@ -82,7 +82,7 @@ class ViewerTabWindow(QtWidgets.QMainWindow):
                         with open(file_path, "rb") as file:
                             data = file.read()
                             filename = os.path.basename(file_path)
-                            file = SimpleFile(filename, data)
+                            file = SimpleFile(filename, data, source_path=file_path)
                             self.load_file(file, i == 0)
 
             open_file_action.triggered.connect(open_file_dialog)

@@ -36,7 +36,8 @@ class IFile(metaclass=ABCMeta):
 class SimpleFile(IFile):
     """Simple file implementation."""
 
-    def __init__(self, name: str, data: bytes):
+    def __init__(self, name: str, data: bytes, *, source_path: str | None = None):
+        self.source_path = source_path
         self._name = name
         self._data = data
 

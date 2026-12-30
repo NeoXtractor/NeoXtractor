@@ -2,13 +2,20 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
 MAX_VERTEX_COUNT = 500000
 MAX_FACE_COUNT = 250000
 MAX_BONE_COUNT = 20000
+
+
+class SubMesh(NamedTuple):
+    vertices: int
+    faces: int
+    uv_layers: int
+    color_layers: int
 
 
 @dataclass
@@ -27,6 +34,33 @@ class Mesh:
     )
     face: list[tuple[int, int, int]] = field(default_factory=list[tuple[int, int, int]])
     uv: list[tuple[float, float]] = field(default_factory=list[tuple[float, float]])
+
+    # UV0 stays in uv for existing consumers. Extra channels are vertex-aligned.
+    extra_uvs: list[list[tuple[float, float]]] = field(default_factory=list)
+    submeshes: list[SubMesh] = field(default_factory=list)
+    material_indices: list[int] = field(default_factory=list)
+    material_names: list[str] = field(default_factory=list)
+
+    def parts(self):
+        """Yield vertex slice, face slice and material slot in file order."""
+        groups = self.submeshes
+        if (
+            not groups
+            or sum(g.vertices for g in groups) != len(self.position)
+            or sum(g.faces for g in groups) != len(self.face)
+        ):
+            yield slice(0, len(self.position)), slice(0, len(self.face)), 0
+            return
+        vertex = face = 0
+        for index, group in enumerate(groups):
+            vertices = slice(vertex, vertex + group.vertices)
+            faces = slice(face, face + group.faces)
+            slot = self.material_indices[index] if self.material_indices else index
+            yield vertices, faces, slot
+            vertex, face = vertices.stop, faces.stop
+
+    def material_name(self, slot: int, default: str) -> str:
+        return self.material_names[slot] if slot < len(self.material_names) else default
 
 
 @dataclass
@@ -104,22 +138,21 @@ class MeshData:
         # Check that face indices are valid
         if self.mesh.face:
             max_index = max(max(face) for face in self.mesh.face)
-            if max_index >= self.mesh.faces:
+            if max_index >= len(self.mesh.position) or min(map(min, self.mesh.face)) < 0:
                 return False
 
         # Check bone data consistency
-        if self.bones.has_bones:
+        if self.has_bones:
             if (
                 len(self.bones.joints) != self.mesh.vertexes
                 or len(self.bones.weights) != self.mesh.vertexes
             ):
                 return False
 
-            # Check bone indices are valid
-            if self.bones.joints:
-                max_bone_index = max(max(bones) for bones in self.bones.joints)
-                if max_bone_index >= len(self.bones.names):
-                    return False
+            for indices, weights in zip(self.bones.joints, self.bones.weights):
+                for joint, weight in zip(indices, weights):
+                    if weight > 0 and not 0 <= joint < len(self.bones.names):
+                        return False
 
         return True
 
@@ -166,6 +199,8 @@ class BaseMeshParser(ABC):
                 normal=model["mesh"]["normal"],
                 face=model["mesh"]["face"],
                 uv=model["mesh"]["uv"],
+                extra_uvs=model["mesh"].get("extra_uvs", []),
+                submeshes=[SubMesh(*g) for g in model["mesh"].get("extra", [])],
             ),
             # Bone data
             bones=Bones(

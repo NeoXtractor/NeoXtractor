@@ -1,11 +1,14 @@
 """Code for viewer tab window customization."""
 
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from PySide6 import QtCore, QtWidgets
 
 from core.mesh_converter import FORMATS, convert_mesh
+from core.mesh_loader.materials import bind_archive_materials, bind_file_materials
+from gui.utils.npk import get_npk_file
 from gui.widgets.managed_rhi_widget import ManagedRhiWidget
 
 if TYPE_CHECKING:
@@ -13,7 +16,7 @@ if TYPE_CHECKING:
     from gui.windows.viewer_tab_window import ViewerTabWindow
 
 
-def _save_as_format(viewer: "MeshViewer", target_format, file_path: str):
+def _save_as_format(viewer: "MeshViewer", target_format, file_path: str, cache=None):
     """
     Save the current mesh in the specified format.
 
@@ -28,6 +31,15 @@ def _save_as_format(viewer: "MeshViewer", target_format, file_path: str):
         )
         return False
     try:
+        source = viewer.get_file()
+        if source is not None and target_format.EXTENSION in (".iqe", ".pmx", ".fbx"):
+            path = getattr(source, "source_path", None)
+            if path:
+                bind_file_materials(mesh.raw_data.mesh, Path(path))
+            else:
+                bind_archive_materials(
+                    mesh.raw_data.mesh, source, get_npk_file(), {} if cache is None else cache
+                )
         # Convert first so a failure never leaves an empty/partial file behind.
         data = convert_mesh(mesh.raw_data, target_format)
         with open(file_path, "wb") as f:
@@ -90,15 +102,28 @@ def _save_all_as_format(window: "ViewerTabWindow", target_format):
     if not save_directory:
         return
 
+    cache = {}
+    used = set()
+    failed = 0
     for i in range(window.tab_widget.count()):
         viewer = cast("MeshViewer", window.tab_widget.widget(i))
         if viewer is None or viewer.render_widget.mesh_data is None:
             continue
-        file_path = os.path.join(
-            save_directory,
-            f"{os.path.splitext(window.tab_widget.tabText(i))[0]}{target_format.EXTENSION}",
-        )
-        _save_as_format(viewer, target_format, file_path)
+        # A restored VFS name can contain directories or duplicate basenames.
+        name = window.tab_widget.tabText(i).replace("\\", "/").rsplit("/", 1)[-1]
+        stem = os.path.splitext(name)[0].replace(":", "_") or "mesh"
+        base = stem
+        suffix = 1
+        while base.casefold() in used:
+            suffix += 1
+            base = f"{stem}_{suffix}"
+        used.add(base.casefold())
+        file_path = os.path.join(save_directory, base + target_format.EXTENSION)
+        if not _save_as_format(viewer, target_format, file_path, cache):
+            failed += 1
+    if failed:
+        QtWidgets.QMessageBox.warning(window, "Save All", f"{failed} mesh export(s) failed.")
+        return
     QtWidgets.QMessageBox.information(
         window,
         "Save All Successful",

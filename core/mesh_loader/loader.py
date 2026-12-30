@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import List, Optional, Union
 
 from core.logger import get_logger
+from core.mesh_loader.materials import bind_file_materials
 from core.mesh_loader.parsers import (
     EggPartyMeshParser,
     MeshParser0,
@@ -90,7 +91,10 @@ class MeshLoader:
             with open(file_path, "rb") as f:
                 file_content = f.read()
 
-            return self.load_from_bytes(file_content)
+            model = self.load_from_bytes(file_content)
+            if model is not None:
+                bind_file_materials(model.mesh, file_path)
+            return model
         except (FileNotFoundError, IOError) as e:
             get_logger().error("Error reading file %s: %s", file_path, e)
 

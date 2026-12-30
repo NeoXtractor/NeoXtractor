@@ -15,10 +15,6 @@ from core.mesh_loader import MeshData
 NAME = "Polygon Model eXtended (PMX) Format"
 EXTENSION = ".pmx"
 
-# Joint index values NeoX uses to mark an unused bone slot.
-_UNUSED_JOINTS = (255, 65535)
-
-
 def _bone_translation(matrix) -> tuple[float, float, float]:
     """Return the translation part of a NeoX bone matrix.
 
@@ -125,7 +121,7 @@ def convert(mesh: MeshData) -> bytes:
 
         if i < len(joints):
             joint_index = [
-                old2new.get(int(j), 0) if int(j) not in _UNUSED_JOINTS else 0
+                old2new.get(int(j), 0)
                 for j in list(joints[i])[:4]
             ]
             joint_weight = (
@@ -150,36 +146,40 @@ def convert(mesh: MeshData) -> bytes:
         )
 
     vertex_total = len(pmx_model.vertices)
-    face_total = 0
-    for face in mesh.mesh.face:
-        face = [int(f) for f in face]
-        # Skip faces that would point outside the vertex list and corrupt the file
-        if any(not 0 <= f < vertex_total for f in face):
-            continue
-        pmx_model.indices.extend(face)
-        face_total += 1
+    # PMX assigns contiguous runs of triangle indices to each material.
+    # Parts sharing a material may be non-adjacent in the source mesh.
+    by_slot: dict[int, list[int]] = {}
+    for _, faces, slot in mesh.mesh.parts():
+        indices = by_slot.setdefault(slot, [])
+        for face in mesh.mesh.face[faces]:
+            if all(0 <= f < vertex_total for f in face):
+                indices.extend(map(int, face))
 
-    pmx_model.materials.append(
-        pmx.Material(
-            name="Mat0",
-            english_name="material0",
-            diffuse_color=common.RGB(1, 1, 1),
-            alpha=1.0,
-            specular_factor=1,
-            specular_color=common.RGB(1, 1, 1),
-            ambient_color=common.RGB(0, 0, 0),
-            flag=0,
-            edge_color=common.RGBA(0, 0, 0, 1),
-            edge_size=0,
-            texture_index=-1,
-            sphere_texture_index=-1,
-            sphere_mode=pmx.MATERIALSPHERE_NONE,
-            toon_sharing_flag=1,
-            toon_texture_index=0,
-            comment="comment",
-            vertex_count=face_total * 3,
+    # pymeshio starts with an empty example material.
+    pmx_model.materials.clear()
+    for slot, indices in sorted(by_slot.items()):
+        pmx_model.indices.extend(indices)
+        pmx_model.materials.append(
+            pmx.Material(
+                name=mesh.mesh.material_name(slot, f"Mat{slot}"),
+                english_name=mesh.mesh.material_name(slot, f"material{slot}"),
+                diffuse_color=common.RGB(1, 1, 1),
+                alpha=1.0,
+                specular_factor=1,
+                specular_color=common.RGB(1, 1, 1),
+                ambient_color=common.RGB(0, 0, 0),
+                flag=0,
+                edge_color=common.RGBA(0, 0, 0, 1),
+                edge_size=0,
+                texture_index=-1,
+                sphere_texture_index=-1,
+                sphere_mode=pmx.MATERIALSPHERE_NONE,
+                toon_sharing_flag=1,
+                toon_texture_index=0,
+                comment="comment",
+                vertex_count=len(indices),
+            )
         )
-    )
 
     # Write to bytes buffer (text encoding 0 = UTF-16LE, as the working
     # converter did via pymeshio.pmx.writer.write_to_file)

@@ -135,26 +135,53 @@ def identify_mesh_type(
     return (-99, 0)
 
 
-# Try to identify if the following data is uint8 or uint16, if its 16 bits, return True, else False
 def bones_is_16(f: BinaryIO, bones: int) -> bool:
-    ret = f.tell()
+    """Probe the first 32-byte name after a possible byte-wide parent array."""
+    pos = f.tell()
     f.seek(bones, 1)
-    count = 0
-    while f.read(1) != b"\x00":
-        count += 1
-    if count == 0 or count > 32:
-        # If im in the middle of the data and I'm on a 00 byte or I read more than 32 bytes of data, its 16 bits
-        f.seek(ret, 0)
-        return True
-    while f.read(1) == b"\x00":
-        count += 1
+    probe = f.read(33)
+    f.seek(pos)
+    prefix, _, padding = probe[:32].partition(b"\0")
+    return (
+        not prefix or prefix.startswith(b"\xff") or len(prefix) == 32
+        or any(padding) or (bones > 1 and probe[32:] == b"\0")
+    )
 
-    # If after jumping the bone count, I read and the sum between the non-zero bytes and the zero bytes is 32, its 16 bits
-    # (since bones names are stored in 32 bit chunks)
-    # # If none of these conditions are met, its 8 bits because I jumped to the middle and its not bone name data
-    f.seek(ret, 0)
 
-    return count != 31
+def _standard_layout(f, size, vertices, faces, uv_count, color_bytes, bone_type, bone_count):
+    """Match ordinary float layouts by their actual flag and optional bone bitset."""
+    start = f.tell()
+    half = bone_type in (3, 4)
+    vector_bytes = 6 if half else 12
+    geometry = 2 * vector_bytes * vertices
+    if size < geometry + 2:
+        return None
+    f.seek(start + geometry)
+    flag = read_uint16(f)
+    f.seek(start)
+    extra = vertices * vector_bytes if flag == 1 else flag * 4
+    remaining = size - geometry - 2 - extra - faces * 6 - uv_count * 8 - color_bytes
+    if bone_type in (0, 3):
+        return (4 if half else 1) if remaining in (0, 32) else None
+    if bone_type not in (1, 4):
+        return None
+    # Some v4 meshes end with uint32 bone_count and one bit per bone.
+    tail = 4 + (bone_count + 7) // 8
+    if remaining >= tail:
+        f.seek(start + size - tail)
+        marker = read_uint32(f)
+        f.seek(start)
+        if marker == bone_count and remaining - tail in (20 * vertices, 24 * vertices):
+            remaining -= tail
+    if remaining == vertices * 24:
+        return 5 if half else 2
+    if remaining == vertices * 20:
+        return 4 if half else 1
+    if remaining == vertices * 24 + 32:
+        return 5 if half else 2
+    if remaining == vertices * 20 + 32:
+        return 4 if half else 1
+    return None
 
 
 def dequant(value: int, min_float: float, max_float: float) -> float:
@@ -280,45 +307,44 @@ class MeshParser0(BaseMeshParser):
 
         f.seek(main_data_offset)
 
-        it = 0  # iterations
         while True:
             vertex_count = read_uint32(f)
             face_count = read_uint32(f)
             uv_layers = read_uint8(f)
-            unknown = read_uint8(f)
+            color_layers = read_uint8(f)
             must_be_one = read_uint16(f)
             model["mesh"]["extra"].append(
-                (vertex_count, face_count, uv_layers, unknown)
+                (vertex_count, face_count, uv_layers, color_layers)
             )
             if must_be_one == 1:
                 vertex_count = read_uint32(f)
                 face_count = read_uint32(f)
                 break
             else:
-                it += 1
                 f.seek(-2, 1)
 
-        for vertex, _, uv, _ in model["mesh"]["extra"]:
-            total_uv_data += vertex * uv
-
-        # Temporary handling, remove if its problematic:
-        total_uv_data = (
-            vertex_count
-            if vertex_count * 2 == total_uv_data and uv_layers == 1
-            else total_uv_data
-        )
-
+        groups = model["mesh"]["extra"]
+        total_uv_data = sum(v * layers for v, _, layers, _ in groups)
+        color_bytes = sum(v * layers * 4 for v, _, _, layers in groups)
         mesh_data_size = ending_address - f.tell()
-
-        type, bytes_to_skip = identify_mesh_type(
-            mesh_data_size,
-            vertex_count,
-            face_count,
-            meshes_inside_data,
-            total_uv_data,
-            model["bones"]["has_bones"],
-            model["version"],
-        )
+        bone_type = model["bones"]["has_bones"]
+        complete = sum(g[0] for g in groups) == vertex_count
+        # Other encodings (including quantized v7) retain their own size probes.
+        type = None
+        bytes_to_skip = 0
+        if complete and meshes_inside == 1 and model["version"] in (3, 4):
+            type = _standard_layout(
+                f, mesh_data_size, vertex_count, face_count, total_uv_data,
+                color_bytes, bone_type, model["bones"].get("count", 0),
+            )
+        grouped = type is not None
+        if not grouped:
+            if vertex_count * 2 == total_uv_data and uv_layers == 1:
+                total_uv_data = vertex_count
+            type, bytes_to_skip = identify_mesh_type(
+                mesh_data_size, vertex_count, face_count, meshes_inside_data,
+                total_uv_data, bone_type, model["version"],
+            )
 
         get_logger().info(
             f"MESH: VERTS: {vertex_count} | FACES: {face_count} | UV_DATA: {total_uv_data} | UV_LAYERS: {'No' if uv_layers == 0 else uv_layers} | TYPE: {type}"
@@ -339,7 +365,7 @@ class MeshParser0(BaseMeshParser):
 
         elif type == 4 or type == 5:
             vert_float_read = read_half_float
-        elif type == 5 or type == 2 or type == 3:
+        if type in (2, 3, 5):
             vert_bone_read = read_uint16
         elif type == 20 or type == 21 or type == 22 or type == 23:
             f.seek(bytes_to_skip, 1)
@@ -409,18 +435,29 @@ class MeshParser0(BaseMeshParser):
             total_uv_data = total_uv_data // 2
 
         model["mesh"]["uv"] = []
-        if uv_layers and type != 100:
+        if grouped:
+            # Each part stores all its UV channels before the next part starts.
+            # The packed colour planes follow the entire UV section.
+            channels = [model["mesh"]["uv"]]
+            for count, _, layers, _ in groups:
+                if not count:
+                    continue
+                while len(channels) < layers:
+                    channels.append([(0.0, 0.0)] * len(channels[0]))
+                for layer, values in enumerate(channels):
+                    if layer < layers:
+                        values.extend((read_float(f), read_float(f)) for _ in range(count))
+                    else:
+                        values.extend([(0.0, 0.0)] * count)
+            model["mesh"]["extra_uvs"] = channels[1:]
+            f.seek(color_bytes, 1)
+        elif uv_layers and type != 100:
             for _ in range(total_uv_data):
                 model["mesh"]["uv"].append((read_float(f), read_float(f)))
         else:
-            for _ in range(vertex_count):
-                model["mesh"]["uv"].append((0.0, 0.0))
+            model["mesh"]["uv"] = [(0.0, 0.0)] * vertex_count
 
-        if (
-            model["bones"]["has_bones"] == 1
-            or model["bones"]["has_bones"] == 4
-            and type != 100
-        ):
+        if bone_type in (1, 4) and type != 100:
             model["bones"]["joints"] = []
             for _ in range(vertex_count):
                 model["bones"]["joints"].append([vert_bone_read(f) for _ in range(4)])
@@ -428,11 +465,7 @@ class MeshParser0(BaseMeshParser):
             model["bones"]["weights"] = []
             for _ in range(vertex_count):
                 model["bones"]["weights"].append([read_float(f) for _ in range(4)])
-        elif (
-            model["bones"]["has_bones"] == 1
-            or model["bones"]["has_bones"] == 4
-            and type == 100
-        ):
+        elif bone_type in (1, 4):
             model["bones"]["joints"] = []
             model["bones"]["weights"] = []
             for _ in range(vertex_count):

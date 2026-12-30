@@ -2,7 +2,7 @@
 
 Writes a self-contained binary FBX 7.4 file (no Autodesk SDK required) with:
 - mesh geometry, per-vertex normals and UVs
-- a single default material
+- polygon materials and additional UV channels when present
 - the skeleton as LimbNode models (when the mesh has bones)
 - a skin deformer with one cluster per bone, plus a bind pose
 
@@ -32,9 +32,6 @@ _FILE_ID = b"\x28\xb3\x2a\xeb\xb6\x24\xcc\xc2\xbf\xc8\xb0\x2a\xa9\x2b\xfc\xf1"
 _TIME_ID = "1970-01-01 10:00:00:000"
 _FOOT_ID = b"\xfa\xbc\xab\x09\xd0\xc8\xd4\x66\xb1\x76\xfb\x83\x1c\xf7\x26\x7e"
 _FOOTER_MAGIC = b"\xf8\x5a\x8c\x6a\xde\xf5\xd9\x7e\xec\xe9\x0c\xe3\x75\x8f\x29\x0b"
-
-# Joint index values NeoX uses to mark an unused bone slot.
-_UNUSED_JOINTS = (255, 65535)
 
 # Mirror X: converts NeoX left-handed space to right-handed (as the viewer does).
 _FLIP_X = np.diag([-1.0, 1.0, 1.0, 1.0])
@@ -267,6 +264,10 @@ def convert(mesh_data: MeshData, flip_uv: bool = True) -> bytes:
 
     faces = np.asarray(mesh.face, dtype=np.int64).reshape(-1, 3)
     valid = ((faces >= 0) & (faces < vertex_count)).all(axis=1)
+    slots = np.empty(len(faces), dtype=np.int32)
+    for _, face_range, slot in mesh.parts():
+        slots[face_range] = slot
+    slots = slots[valid]
     faces = faces[valid][:, [0, 2, 1]]  # reverse winding after the X mirror
     if len(faces) == 0:
         raise ValueError("Mesh has no valid faces to export")
@@ -281,7 +282,8 @@ def convert(mesh_data: MeshData, flip_uv: bool = True) -> bytes:
         next_id[0] += 1
         return next_id[0]
 
-    model_id, geometry_id, material_id = new_id(), new_id(), new_id()
+    model_id, geometry_id = new_id(), new_id()
+    material_count = int(slots.max()) + 1
     connections: list[tuple[int, int]] = []  # (child, parent)
 
     objects = _Node("Objects")
@@ -308,29 +310,37 @@ def convert(mesh_data: MeshData, flip_uv: bool = True) -> bytes:
         ref.add("Type", _str("LayerElementNormal"))
         ref.add("TypedIndex", _i32(0))
 
+    layers = [layer]
     if uvs is not None:
-        le = geometry.add("LayerElementUV", _i32(0))
-        le.add("Version", _i32(101))
-        le.add("Name", _str("UVMap"))
-        le.add("MappingInformationType", _str("ByPolygonVertex"))
-        le.add("ReferenceInformationType", _str("IndexToDirect"))
-        le.add("UV", _f64_arr(uvs))
-        le.add("UVIndex", _i32_arr(faces))
-        ref = layer.add("LayerElement")
-        ref.add("Type", _str("LayerElementUV"))
-        ref.add("TypedIndex", _i32(0))
+        for channel, values in enumerate([uvs, *mesh.extra_uvs]):
+            if channel:
+                values = np.asarray(values, dtype=np.float64).reshape(-1, 2).copy()
+                if flip_uv:
+                    values[:, 1] = 1.0 - values[:, 1]
+                layers.append(_Node("Layer", _i32(channel)))
+                layers[-1].add("Version", _i32(100))
+            le = geometry.add("LayerElementUV", _i32(channel))
+            le.add("Version", _i32(101))
+            le.add("Name", _str(f"UVMap{channel}" if channel else "UVMap"))
+            le.add("MappingInformationType", _str("ByPolygonVertex"))
+            le.add("ReferenceInformationType", _str("IndexToDirect"))
+            le.add("UV", _f64_arr(values))
+            le.add("UVIndex", _i32_arr(faces))
+            ref = layers[-1].add("LayerElement")
+            ref.add("Type", _str("LayerElementUV"))
+            ref.add("TypedIndex", _i32(channel))
 
     le = geometry.add("LayerElementMaterial", _i32(0))
     le.add("Version", _i32(101))
     le.add("Name", _str(""))
-    le.add("MappingInformationType", _str("AllSame"))
+    le.add("MappingInformationType", _str("ByPolygon" if material_count > 1 else "AllSame"))
     le.add("ReferenceInformationType", _str("IndexToDirect"))
-    le.add("Materials", _i32_arr([0]))
+    le.add("Materials", _i32_arr(slots if material_count > 1 else [0]))
     ref = layer.add("LayerElement")
     ref.add("Type", _str("LayerElementMaterial"))
     ref.add("TypedIndex", _i32(0))
 
-    geometry.children.append(layer)
+    geometry.children.extend(layers)
 
     model = objects.add(
         "Model", _i64(model_id), _str(_obj_name("NeoXMesh", "Model")), _str("Mesh")
@@ -341,17 +351,20 @@ def convert(mesh_data: MeshData, flip_uv: bool = True) -> bytes:
     model.add("Shading", _bool(True))
     model.add("Culling", _str("CullingOff"))
 
-    material = objects.add(
-        "Material", _i64(material_id), _str(_obj_name("Material", "Material")), _str("")
-    )
-    material.add("Version", _i32(102))
-    material.add("ShadingModel", _str("phong"))
-    material.add("MultiLayer", _i32(0))
-    props = material.add("Properties70")
-    _p(props, "DiffuseColor", "Color", "", "A", _f64(0.8), _f64(0.8), _f64(0.8))
-
-    connections += [(model_id, 0), (geometry_id, model_id), (material_id, model_id)]
-    counts = {"Model": 1, "Geometry": 1, "Material": 1}
+    connections += [(model_id, 0), (geometry_id, model_id)]
+    for slot in range(material_count):
+        material_id = new_id()
+        name = mesh.material_name(slot, f"Mat{slot}" if material_count > 1 else "Material")
+        material = objects.add(
+            "Material", _i64(material_id), _str(_obj_name(name, "Material")), _str("")
+        )
+        material.add("Version", _i32(102))
+        material.add("ShadingModel", _str("phong"))
+        material.add("MultiLayer", _i32(0))
+        props = material.add("Properties70")
+        _p(props, "DiffuseColor", "Color", "", "A", _f64(0.8), _f64(0.8), _f64(0.8))
+        connections.append((material_id, model_id))
+    counts = {"Model": 1, "Geometry": 1, "Material": material_count}
 
     # ---- skeleton & skin ------------------------------------------------- #
     bones = mesh_data.bones
@@ -414,7 +427,7 @@ def convert(mesh_data: MeshData, flip_uv: bool = True) -> bytes:
         ):
             for joint, weight in zip(list(joint_row)[:4], list(weight_row)[:4]):
                 joint, weight = int(joint), float(weight)
-                if joint in _UNUSED_JOINTS or not 0 <= joint < bone_count or weight <= 0:
+                if not 0 <= joint < bone_count or weight <= 0:
                     continue
                 influences[joint][v] = influences[joint].get(v, 0.0) + weight
 
